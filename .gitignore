@@ -1,0 +1,18 @@
+# macOS
+.DS_Store
+
+# IntelliJ IDEA
+.idea/
+*.iml
+out/
+
+# Maven & Java compiled files
+target/
+*.class
+*.jar
+*.war
+*.log
+
+# Credentials & SSH keys (防误传私钥到 GitHub)
+*.pem
+*.key
