@@ -1,0 +1,27 @@
+# Java / Maven 编译产物
+target/
+*.class
+*.jar
+*.war
+
+# Go 编译产物与测试二进制
+go-server/server
+go-server/albumstore*
+*.exe
+*.test
+*.out
+
+# 压测生成的超大原始 CSV 数据（60万行）
+*_raw.csv
+*.csv
+
+# Python 缓存
+__pycache__/
+*.pyc
+.venv/
+
+# macOS 与 IDE 配置文件
+.DS_Store
+.idea/
+*.iml
+.vscode/
