@@ -16,3 +16,8 @@ target/
 # Credentials & SSH keys (防误传私钥到 GitHub)
 *.pem
 *.key
+
+
+*_raw.csv
+local_test_*.csv
+assignments/assignment2/server/a2-server
