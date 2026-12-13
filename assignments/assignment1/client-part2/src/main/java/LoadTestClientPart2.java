@@ -14,6 +14,7 @@ import org.apache.http.util.EntityUtils;
 import java.io.BufferedWriter;
 import java.io.FileWriter;
 import java.io.IOException;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Paths;
 import java.util.ArrayList;
@@ -21,6 +22,8 @@ import java.util.Collections;
 import java.util.List;
 import java.util.TreeMap;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 public class LoadTestClientPart2 {
     private static final int WARMUP_THREADS = 10;
@@ -30,6 +33,7 @@ public class LoadTestClientPart2 {
 
     private static final String PROFILE_JSON =
             "{\"artist\":\"Sex Pistols\",\"title\":\"Never Mind The Bollocks!\",\"year\":\"1977\"}";
+    private static final Pattern ALBUM_ID_PATTERN = Pattern.compile("\"albumID\"\\s*:\\s*\"([^\"]+)\"");
     private static byte[] imageBytes;
 
     private static final AtomicInteger successRequests = new AtomicInteger(0);
@@ -53,8 +57,8 @@ public class LoadTestClientPart2 {
         int threadGroupSize = args.length > 0 ? Integer.parseInt(args[0]) : 10;
         int numThreadGroups = args.length > 1 ? Integer.parseInt(args[1]) : 30;
         int delaySeconds = args.length > 2 ? Integer.parseInt(args[2]) : 2;
-        String baseUrl = args.length > 3 ? args[3] : "http://9.205.104.22:8081";
-        String outputPrefix = args.length > 4 ? args[4] : "results";
+        String baseUrl = args.length > 3 ? args[3] : "http://localhost:8080";
+        String outputPrefix = args.length > 4 ? args[4] : "results_a2";
         String imagePath = args.length > 5 ? args[5] : "/Users/zexi/cs6650/assignments/assignment1/nmtb.png";
 
         imageBytes = Files.readAllBytes(Paths.get(imagePath));
@@ -89,7 +93,7 @@ public class LoadTestClientPart2 {
             }
             System.out.println("Warmup completed. Starting main load test...");
 
-            // 2. 正式压测阶段（每个线程持有独立列表，零锁竞争）
+            // 2. 正式压测阶段
             int totalThreads = threadGroupSize * numThreadGroups;
             List<List<RequestRecord>> perThreadRecords = Collections.synchronizedList(new ArrayList<>(totalThreads));
             List<Thread> allGroupThreads = new ArrayList<>(totalThreads);
@@ -118,7 +122,7 @@ public class LoadTestClientPart2 {
             int totalSuccess = successRequests.get();
             double throughput = totalSuccess / wallTimeSec;
 
-            // 3. 汇总所有线程记录并计算统计指标
+            // 3. 汇总统计与导出 CSV
             List<Long> postLatencies = new ArrayList<>();
             List<Long> getLatencies = new ArrayList<>();
             List<Long> allLatencies = new ArrayList<>();
@@ -142,7 +146,6 @@ public class LoadTestClientPart2 {
                 }
             }
 
-            // 导出每秒吞吐量 CSV（方便直接用 Excel / Python 画 Step 6 折线图）
             String plotCsvPath = outputPrefix + "_throughput_per_sec.csv";
             try (BufferedWriter writer = new BufferedWriter(new FileWriter(plotCsvPath))) {
                 writer.write("second,requests_per_sec\n");
@@ -187,47 +190,47 @@ public class LoadTestClientPart2 {
 
     private static void runWorker(CloseableHttpClient client, String baseUrl, int iterations, List<RequestRecord> records) {
         String postUrl = baseUrl + "/albums";
-        String getUrl = baseUrl + "/albums/1";
 
         for (int i = 0; i < iterations; i++) {
-            executeWithRetry(client, postUrl, true, records);
-            executeWithRetry(client, getUrl, false, records);
+            // 1. 先 POST 创建记录并解析返回的真实 albumID
+            String albumID = executePostWithRetry(client, postUrl, records);
+            // 2. 用拿到的 albumID 发起 GET 查询；若 POST 失败则记录 GET 失败
+            if (albumID != null) {
+                executeGetWithRetry(client, baseUrl + "/albums/" + albumID, records);
+            } else if (records != null) {
+                failedRequests.incrementAndGet();
+            }
         }
     }
 
-    private static void executeWithRetry(CloseableHttpClient client, String url, boolean isPost, List<RequestRecord> records) {
-        String type = isPost ? "POST" : "GET";
+    private static String executePostWithRetry(CloseableHttpClient client, String url, List<RequestRecord> records) {
         for (int attempt = 1; attempt <= MAX_RETRIES; attempt++) {
             long reqStart = System.currentTimeMillis();
             try {
-                int status;
-                if (isPost) {
-                    HttpPost post = new HttpPost(url);
-                    HttpEntity entity = MultipartEntityBuilder.create()
-                            .addBinaryBody("image", imageBytes, ContentType.IMAGE_PNG, "nmtb.png")
-                            .addTextBody("profile", PROFILE_JSON, ContentType.TEXT_PLAIN)
-                            .build();
-                    post.setEntity(entity);
+                HttpPost post = new HttpPost(url);
+                HttpEntity entity = MultipartEntityBuilder.create()
+                        .addBinaryBody("image", imageBytes, ContentType.IMAGE_PNG, "nmtb.png")
+                        .addTextBody("profile", PROFILE_JSON, ContentType.TEXT_PLAIN)
+                        .build();
+                post.setEntity(entity);
 
-                    try (CloseableHttpResponse response = client.execute(post)) {
-                        status = response.getStatusLine().getStatusCode();
-                        EntityUtils.consume(response.getEntity());
-                    }
-                } else {
-                    HttpGet get = new HttpGet(url);
-                    try (CloseableHttpResponse response = client.execute(get)) {
-                        status = response.getStatusLine().getStatusCode();
-                        EntityUtils.consume(response.getEntity());
-                    }
-                }
+                try (CloseableHttpResponse response = client.execute(post)) {
+                    int status = response.getStatusLine().getStatusCode();
+                    String body = response.getEntity() != null
+                            ? EntityUtils.toString(response.getEntity(), StandardCharsets.UTF_8)
+                            : "";
+                    long latency = System.currentTimeMillis() - reqStart;
 
-                long latency = System.currentTimeMillis() - reqStart;
-                if (status >= 200 && status < 300) {
-                    if (records != null) {
-                        records.add(new RequestRecord(reqStart, type, latency, status));
-                        successRequests.incrementAndGet();
+                    if (status >= 200 && status < 300) {
+                        String albumID = extractAlbumID(body);
+                        if (albumID != null) {
+                            if (records != null) {
+                                records.add(new RequestRecord(reqStart, "POST", latency, status));
+                                successRequests.incrementAndGet();
+                            }
+                            return albumID;
+                        }
                     }
-                    return;
                 }
             } catch (IOException ignored) {
             }
@@ -235,5 +238,37 @@ public class LoadTestClientPart2 {
         if (records != null) {
             failedRequests.incrementAndGet();
         }
+        return null;
+    }
+
+    private static void executeGetWithRetry(CloseableHttpClient client, String url, List<RequestRecord> records) {
+        for (int attempt = 1; attempt <= MAX_RETRIES; attempt++) {
+            long reqStart = System.currentTimeMillis();
+            try {
+                HttpGet get = new HttpGet(url);
+                try (CloseableHttpResponse response = client.execute(get)) {
+                    int status = response.getStatusLine().getStatusCode();
+                    EntityUtils.consume(response.getEntity());
+                    long latency = System.currentTimeMillis() - reqStart;
+
+                    if (status >= 200 && status < 300) {
+                        if (records != null) {
+                            records.add(new RequestRecord(reqStart, "GET", latency, status));
+                            successRequests.incrementAndGet();
+                        }
+                        return;
+                    }
+                }
+            } catch (IOException ignored) {
+            }
+        }
+        if (records != null) {
+            failedRequests.incrementAndGet();
+        }
+    }
+
+    private static String extractAlbumID(String json) {
+        Matcher matcher = ALBUM_ID_PATTERN.matcher(json);
+        return matcher.find() ? matcher.group(1) : null;
     }
 }
