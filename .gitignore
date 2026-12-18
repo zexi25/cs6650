@@ -21,3 +21,4 @@ target/
 *_raw.csv
 local_test_*.csv
 assignments/assignment2/server/a2-server
+assignments/assignment3/server/a3-server

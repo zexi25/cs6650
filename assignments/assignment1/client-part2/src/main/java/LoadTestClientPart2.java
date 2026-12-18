@@ -1,52 +1,42 @@
-import org.apache.http.HttpEntity;
-import org.apache.http.client.config.RequestConfig;
-import org.apache.http.client.methods.CloseableHttpResponse;
-import org.apache.http.client.methods.HttpGet;
-import org.apache.http.client.methods.HttpPost;
-import org.apache.http.config.SocketConfig;
-import org.apache.http.entity.ContentType;
-import org.apache.http.entity.mime.MultipartEntityBuilder;
-import org.apache.http.impl.client.CloseableHttpClient;
-import org.apache.http.impl.client.HttpClients;
-import org.apache.http.impl.conn.PoolingHttpClientConnectionManager;
-import org.apache.http.util.EntityUtils;
-
-import java.io.BufferedWriter;
+import java.io.File;
 import java.io.FileWriter;
-import java.io.IOException;
+import java.io.PrintWriter;
+import java.net.URI;
+import java.net.http.HttpClient;
+import java.net.http.HttpRequest;
+import java.net.http.HttpResponse;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
-import java.nio.file.Paths;
+import java.time.Duration;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
-import java.util.TreeMap;
+import java.util.concurrent.ConcurrentLinkedQueue;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
 public class LoadTestClientPart2 {
-    private static final int WARMUP_THREADS = 10;
-    private static final int WARMUP_ITERATIONS = 100;
-    private static final int MAIN_ITERATIONS = 1000;
-    private static final int MAX_RETRIES = 5;
 
-    private static final String PROFILE_JSON =
-            "{\"artist\":\"Sex Pistols\",\"title\":\"Never Mind The Bollocks!\",\"year\":\"1977\"}";
+    private static final int ITERATIONS_PER_THREAD = 100;
     private static final Pattern ALBUM_ID_PATTERN = Pattern.compile("\"albumID\"\\s*:\\s*\"([^\"]+)\"");
-    private static byte[] imageBytes;
 
-    private static final AtomicInteger successRequests = new AtomicInteger(0);
+    private static final AtomicInteger successfulRequests = new AtomicInteger(0);
     private static final AtomicInteger failedRequests = new AtomicInteger(0);
+    private static final ConcurrentLinkedQueue<Record> records = new ConcurrentLinkedQueue<>();
 
-    static class RequestRecord {
-        final long startTimeMs;
+    static class Record {
+        final long startTime;
         final String requestType;
         final long latencyMs;
         final int responseCode;
 
-        RequestRecord(long startTimeMs, String requestType, long latencyMs, int responseCode) {
-            this.startTimeMs = startTimeMs;
+        Record(long startTime, String requestType, long latencyMs, int responseCode) {
+            this.startTime = startTime;
             this.requestType = requestType;
             this.latencyMs = latencyMs;
             this.responseCode = responseCode;
@@ -54,221 +44,252 @@ public class LoadTestClientPart2 {
     }
 
     public static void main(String[] args) throws Exception {
+        // 支持命令行传参: <threadGroupSize> <numThreadGroups> <delaySeconds> <serverUrl> [imagePath]
         int threadGroupSize = args.length > 0 ? Integer.parseInt(args[0]) : 10;
-        int numThreadGroups = args.length > 1 ? Integer.parseInt(args[1]) : 30;
-        int delaySeconds = args.length > 2 ? Integer.parseInt(args[2]) : 2;
-        String baseUrl = args.length > 3 ? args[3] : "http://localhost:8080";
-        String outputPrefix = args.length > 4 ? args[4] : "results_a2";
-        String imagePath = args.length > 5 ? args[5] : "/Users/zexi/cs6650/assignments/assignment1/nmtb.png";
+        int numThreadGroups = args.length > 1 ? Integer.parseInt(args[1]) : 20;
+        int delaySeconds    = args.length > 2 ? Integer.parseInt(args[2]) : 2;
+        String baseUrl      = args.length > 3 ? args[3] : "http://9.205.104.22:8080";
+        String imagePath    = args.length > 4 ? args[4] : "nmtb.png";
 
-        imageBytes = Files.readAllBytes(Paths.get(imagePath));
+        byte[] imageBytes;
+        File imgFile = new File(imagePath);
+        if (imgFile.exists()) {
+            imageBytes = Files.readAllBytes(imgFile.toPath());
+        } else {
+            // 若当前目录没有测试图片，自动生成一段占位字节用于压测
+            imageBytes = new byte[1024];
+            Arrays.fill(imageBytes, (byte) 1);
+            System.out.println("[WARN] Image not found at " + imagePath + ", using 1KB dummy bytes.");
+        }
 
-        int maxConnections = Math.max(200, threadGroupSize * numThreadGroups + 20);
-        PoolingHttpClientConnectionManager cm = new PoolingHttpClientConnectionManager();
-        cm.setMaxTotal(maxConnections);
-        cm.setDefaultMaxPerRoute(maxConnections);
-        cm.setDefaultSocketConfig(SocketConfig.custom().setTcpNoDelay(true).build());
+        String boundary = "----CS6650Boundary" + System.currentTimeMillis();
+        byte[] multipartBody = buildMultipartBody(boundary, imageBytes);
 
-        RequestConfig requestConfig = RequestConfig.custom()
-                .setConnectTimeout(10_000)
-                .setSocketTimeout(10_000)
-                .setConnectionRequestTimeout(10_000)
+        HttpClient client = HttpClient.newBuilder()
+                .connectTimeout(Duration.ofSeconds(10))
+                .version(HttpClient.Version.HTTP_1_1)
                 .build();
 
-        try (CloseableHttpClient client = HttpClients.custom()
-                .setConnectionManager(cm)
-                .setDefaultRequestConfig(requestConfig)
-                .build()) {
+        System.out.printf("Starting A3 Load Test -> %s | threadGroupSize=%d, numThreadGroups=%d, delay=%ds, iterations=%d%n",
+                baseUrl, threadGroupSize, numThreadGroups, delaySeconds, ITERATIONS_PER_THREAD);
 
-            // 1. 预热阶段
-            System.out.println("Starting warmup phase...");
-            List<Thread> warmupThreads = new ArrayList<>();
-            for (int i = 0; i < WARMUP_THREADS; i++) {
-                Thread t = new Thread(() -> runWorker(client, baseUrl, WARMUP_ITERATIONS, null));
-                warmupThreads.add(t);
-                t.start();
-            }
-            for (Thread t : warmupThreads) {
-                t.join();
-            }
-            System.out.println("Warmup completed. Starting main load test...");
+        // 1. 预热阶段 (可选 2 个线程跑 10 次，确保连接池和 TCP 预热完毕)
+        warmUp(client, baseUrl, boundary, multipartBody);
 
-            // 2. 正式压测阶段
-            int totalThreads = threadGroupSize * numThreadGroups;
-            List<List<RequestRecord>> perThreadRecords = Collections.synchronizedList(new ArrayList<>(totalThreads));
-            List<Thread> allGroupThreads = new ArrayList<>(totalThreads);
+        // 2. 正式压测阶段
+        int totalThreads = threadGroupSize * numThreadGroups;
+        ExecutorService executor = Executors.newFixedThreadPool(totalThreads);
+        CountDownLatch allDone = new CountDownLatch(totalThreads);
 
-            long testStartTime = System.currentTimeMillis();
+        long wallStart = System.currentTimeMillis();
 
-            for (int g = 0; g < numThreadGroups; g++) {
-                for (int i = 0; i < threadGroupSize; i++) {
-                    List<RequestRecord> localRecords = new ArrayList<>(MAIN_ITERATIONS * 2);
-                    perThreadRecords.add(localRecords);
-                    Thread t = new Thread(() -> runWorker(client, baseUrl, MAIN_ITERATIONS, localRecords));
-                    allGroupThreads.add(t);
-                    t.start();
-                }
-                if (g < numThreadGroups - 1 && delaySeconds > 0) {
-                    Thread.sleep(delaySeconds * 1000L);
-                }
-            }
-
-            for (Thread t : allGroupThreads) {
-                t.join();
-            }
-
-            long testEndTime = System.currentTimeMillis();
-            double wallTimeSec = (testEndTime - testStartTime) / 1000.0;
-            int totalSuccess = successRequests.get();
-            double throughput = totalSuccess / wallTimeSec;
-
-            // 3. 汇总统计与导出 CSV
-            List<Long> postLatencies = new ArrayList<>();
-            List<Long> getLatencies = new ArrayList<>();
-            List<Long> allLatencies = new ArrayList<>();
-            TreeMap<Integer, Integer> throughputPerSecond = new TreeMap<>();
-
-            String rawCsvPath = outputPrefix + "_raw.csv";
-            try (BufferedWriter writer = new BufferedWriter(new FileWriter(rawCsvPath))) {
-                writer.write("startTimeMs,requestType,latencyMs,responseCode\n");
-                for (List<RequestRecord> threadList : perThreadRecords) {
-                    for (RequestRecord rec : threadList) {
-                        writer.write(rec.startTimeMs + "," + rec.requestType + "," + rec.latencyMs + "," + rec.responseCode + "\n");
-                        allLatencies.add(rec.latencyMs);
-                        if ("POST".equals(rec.requestType)) {
-                            postLatencies.add(rec.latencyMs);
-                        } else {
-                            getLatencies.add(rec.latencyMs);
+        for (int g = 0; g < numThreadGroups; g++) {
+            for (int t = 0; t < threadGroupSize; t++) {
+                executor.submit(() -> {
+                    try {
+                        for (int i = 0; i < ITERATIONS_PER_THREAD; i++) {
+                            // (1) POST /albums 并解析 albumID
+                            String albumID = postAlbum(client, baseUrl, boundary, multipartBody);
+                            if (albumID == null) {
+                                continue;
+                            }
+                            // (2) POST 2 likes and 1 dislike
+                            postReview(client, baseUrl, "like", albumID);
+                            postReview(client, baseUrl, "like", albumID);
+                            postReview(client, baseUrl, "dislike", albumID);
                         }
-                        int secondBucket = (int) ((rec.startTimeMs - testStartTime) / 1000L);
-                        throughputPerSecond.merge(secondBucket, 1, Integer::sum);
+                    } finally {
+                        allDone.countDown();
                     }
+                });
+            }
+            if (g < numThreadGroups - 1 && delaySeconds > 0) {
+                Thread.sleep(delaySeconds * 1000L);
+            }
+        }
+
+        allDone.await();
+        long wallEnd = System.currentTimeMillis();
+        executor.shutdown();
+
+        double wallTimeSec = (wallEnd - wallStart) / 1000.0;
+        int ok = successfulRequests.get();
+        int fail = failedRequests.get();
+        double throughput = ok / wallTimeSec;
+
+        System.out.println("\n================ A3 LOAD TEST RESULTS ================");
+        System.out.printf("Successful requests : %d%n", ok);
+        System.out.printf("Failed requests     : %d%n", fail);
+        System.out.printf("Total Wall Time     : %.2f seconds%n", wallTimeSec);
+        System.out.printf("Overall Throughput  : %.2f req/sec%n", throughput);
+
+        printStats("ALL REQUESTS", records);
+        printStats("POST /albums", filterByType("POST_ALBUM"));
+        printStats("POST /review", filterByType("POST_REVIEW"));
+
+        String csvName = String.format("a3_results_%dx%d.csv", threadGroupSize, numThreadGroups);
+        writeCsv(csvName);
+        System.out.println("Saved detailed metrics to: " + csvName);
+    }
+
+    private static void warmUp(HttpClient client, String baseUrl, String boundary, byte[] multipartBody) {
+        System.out.println("Running warm-up (2 threads x 10 iterations)...");
+        try {
+            for (int i = 0; i < 10; i++) {
+                String albumID = postAlbum(client, baseUrl, boundary, multipartBody);
+                if (albumID != null) {
+                    postReview(client, baseUrl, "like", albumID);
                 }
             }
+        } catch (Exception ignored) {
+        }
+        // 清空预热统计
+        records.clear();
+        successfulRequests.set(0);
+        failedRequests.set(0);
+        System.out.println("Warm-up complete.\n");
+    }
 
-            String plotCsvPath = outputPrefix + "_throughput_per_sec.csv";
-            try (BufferedWriter writer = new BufferedWriter(new FileWriter(plotCsvPath))) {
-                writer.write("second,requests_per_sec\n");
-                for (var entry : throughputPerSecond.entrySet()) {
-                    writer.write(entry.getKey() + "," + entry.getValue() + "\n");
+    private static String postAlbum(HttpClient client, String baseUrl, String boundary, byte[] body) {
+        long start = System.currentTimeMillis();
+        int status = -1;
+        String albumID = null;
+
+        try {
+            HttpRequest request = HttpRequest.newBuilder()
+                    .uri(URI.create(baseUrl + "/albums"))
+                    .timeout(Duration.ofSeconds(15))
+                    .header("Content-Type", "multipart/form-data; boundary=" + boundary)
+                    .POST(HttpRequest.BodyPublishers.ofByteArray(body))
+                    .build();
+
+            HttpResponse<String> response = executeWithRetry(client, request, 3);
+            status = response.statusCode();
+            if (status == 200 || status == 201) {
+                successfulRequests.incrementAndGet();
+                Matcher m = ALBUM_ID_PATTERN.matcher(response.body());
+                if (m.find()) {
+                    albumID = m.group(1);
                 }
+            } else {
+                failedRequests.incrementAndGet();
             }
+        } catch (Exception e) {
+            failedRequests.incrementAndGet();
+        } finally {
+            long latency = System.currentTimeMillis() - start;
+            records.add(new Record(start, "POST_ALBUM", latency, status));
+        }
+        return albumID;
+    }
 
-            System.out.println("==========================================");
-            System.out.printf("Target Server:    %s%n", baseUrl);
-            System.out.printf("Config:           groupSize=%d, numGroups=%d, delay=%ds%n",
-                    threadGroupSize, numThreadGroups, delaySeconds);
-            System.out.printf("Success Requests: %d | Failed: %d%n", totalSuccess, failedRequests.get());
-            System.out.printf("Wall Time:        %.2f s%n", wallTimeSec);
-            System.out.printf("Throughput:       %.2f req/sec%n", throughput);
-            System.out.println("------------------------------------------");
-            printLatencyStats("ALL ", allLatencies);
-            printLatencyStats("POST", postLatencies);
-            printLatencyStats("GET ", getLatencies);
-            System.out.println("------------------------------------------");
-            System.out.println("Saved raw log CSV:  " + rawCsvPath);
-            System.out.println("Saved plot data CSV:" + plotCsvPath);
-            System.out.println("==========================================");
+    private static void postReview(HttpClient client, String baseUrl, String likeOrNot, String albumID) {
+        long start = System.currentTimeMillis();
+        int status = -1;
+
+        try {
+            HttpRequest request = HttpRequest.newBuilder()
+                    .uri(URI.create(baseUrl + "/review/" + likeOrNot + "/" + albumID))
+                    .timeout(Duration.ofSeconds(10))
+                    .POST(HttpRequest.BodyPublishers.noBody())
+                    .build();
+
+            HttpResponse<String> response = executeWithRetry(client, request, 3);
+            status = response.statusCode();
+            if (status == 200 || status == 201) {
+                successfulRequests.incrementAndGet();
+            } else {
+                failedRequests.incrementAndGet();
+            }
+        } catch (Exception e) {
+            failedRequests.incrementAndGet();
+        } finally {
+            long latency = System.currentTimeMillis() - start;
+            records.add(new Record(start, "POST_REVIEW", latency, status));
         }
     }
 
-    private static void printLatencyStats(String label, List<Long> latencies) {
-        if (latencies.isEmpty()) return;
+    private static HttpResponse<String> executeWithRetry(HttpClient client, HttpRequest request, int maxRetries) throws Exception {
+        Exception lastEx = null;
+        for (int attempt = 0; attempt <= maxRetries; attempt++) {
+            try {
+                HttpResponse<String> res = client.send(request, HttpResponse.BodyHandlers.ofString());
+                if (res.statusCode() < 500 || attempt == maxRetries) {
+                    return res;
+                }
+            } catch (Exception e) {
+                lastEx = e;
+                if (attempt == maxRetries) {
+                    throw e;
+                }
+            }
+            Thread.sleep(50L * (attempt + 1));
+        }
+        throw lastEx != null ? lastEx : new RuntimeException("Request failed after retries");
+    }
+
+    private static byte[] buildMultipartBody(String boundary, byte[] imageBytes) {
+        StringBuilder sb = new StringBuilder();
+        sb.append("--").append(boundary).append("\r\n");
+        sb.append("Content-Disposition: form-data; name=\"profile\"\r\n");
+        sb.append("Content-Type: application/json\r\n\r\n");
+        sb.append("{\"artist\":\"Sex Pistols\",\"title\":\"Never Mind The Bollocks!\",\"year\":\"1977\"}\r\n");
+
+        sb.append("--").append(boundary).append("\r\n");
+        sb.append("Content-Disposition: form-data; name=\"image\"; filename=\"nmtb.png\"\r\n");
+        sb.append("Content-Type: image/png\r\n\r\n");
+
+        byte[] header = sb.toString().getBytes(StandardCharsets.UTF_8);
+        byte[] footer = ("\r\n--" + boundary + "--\r\n").getBytes(StandardCharsets.UTF_8);
+
+        byte[] full = new byte[header.length + imageBytes.length + footer.length];
+        System.arraycopy(header, 0, full, 0, header.length);
+        System.arraycopy(imageBytes, 0, full, header.length, imageBytes.length);
+        System.arraycopy(footer, 0, full, header.length + imageBytes.length, footer.length);
+        return full;
+    }
+
+    private static List<Record> filterByType(String type) {
+        List<Record> filtered = new ArrayList<>();
+        for (Record r : records) {
+            if (type.equals(r.requestType)) {
+                filtered.add(r);
+            }
+        }
+        return filtered;
+    }
+
+    private static void printStats(String label, Iterable<Record> list) {
+        List<Long> latencies = new ArrayList<>();
+        for (Record r : list) {
+            latencies.add(r.latencyMs);
+        }
+        if (latencies.isEmpty()) {
+            return;
+        }
         Collections.sort(latencies);
         int n = latencies.size();
-        long sum = 0;
-        for (long v : latencies) sum += v;
-        double mean = (double) sum / n;
+        double sum = 0;
+        for (long l : latencies) sum += l;
+        double mean = sum / n;
         long median = latencies.get(n / 2);
-        long p99 = latencies.get((int) Math.min(n - 1, Math.ceil(n * 0.99) - 1));
+        long p99 = latencies.get((int) Math.min(n - 1, Math.floor(n * 0.99)));
         long min = latencies.get(0);
         long max = latencies.get(n - 1);
 
-        System.out.printf("[%s] Mean: %.2f ms | Median: %d ms | P99: %d ms | Min: %d ms | Max: %d ms%n",
-                label, mean, median, p99, min, max);
+        System.out.printf("%n--- %s (count=%d) ---%n", label, n);
+        System.out.printf("Mean: %.2f ms | Median: %d ms | P99: %d ms | Min: %d ms | Max: %d ms%n",
+                mean, median, p99, min, max);
     }
 
-    private static void runWorker(CloseableHttpClient client, String baseUrl, int iterations, List<RequestRecord> records) {
-        String postUrl = baseUrl + "/albums";
-
-        for (int i = 0; i < iterations; i++) {
-            // 1. 先 POST 创建记录并解析返回的真实 albumID
-            String albumID = executePostWithRetry(client, postUrl, records);
-            // 2. 用拿到的 albumID 发起 GET 查询；若 POST 失败则记录 GET 失败
-            if (albumID != null) {
-                executeGetWithRetry(client, baseUrl + "/albums/" + albumID, records);
-            } else if (records != null) {
-                failedRequests.incrementAndGet();
+    private static void writeCsv(String fileName) {
+        try (PrintWriter pw = new PrintWriter(new FileWriter(fileName))) {
+            pw.println("start_time,request_type,latency_ms,response_code");
+            for (Record r : records) {
+                pw.printf("%d,%s,%d,%d%n", r.startTime, r.requestType, r.latencyMs, r.responseCode);
             }
+        } catch (Exception e) {
+            System.err.println("Failed to write CSV: " + e.getMessage());
         }
-    }
-
-    private static String executePostWithRetry(CloseableHttpClient client, String url, List<RequestRecord> records) {
-        for (int attempt = 1; attempt <= MAX_RETRIES; attempt++) {
-            long reqStart = System.currentTimeMillis();
-            try {
-                HttpPost post = new HttpPost(url);
-                HttpEntity entity = MultipartEntityBuilder.create()
-                        .addBinaryBody("image", imageBytes, ContentType.IMAGE_PNG, "nmtb.png")
-                        .addTextBody("profile", PROFILE_JSON, ContentType.TEXT_PLAIN)
-                        .build();
-                post.setEntity(entity);
-
-                try (CloseableHttpResponse response = client.execute(post)) {
-                    int status = response.getStatusLine().getStatusCode();
-                    String body = response.getEntity() != null
-                            ? EntityUtils.toString(response.getEntity(), StandardCharsets.UTF_8)
-                            : "";
-                    long latency = System.currentTimeMillis() - reqStart;
-
-                    if (status >= 200 && status < 300) {
-                        String albumID = extractAlbumID(body);
-                        if (albumID != null) {
-                            if (records != null) {
-                                records.add(new RequestRecord(reqStart, "POST", latency, status));
-                                successRequests.incrementAndGet();
-                            }
-                            return albumID;
-                        }
-                    }
-                }
-            } catch (IOException ignored) {
-            }
-        }
-        if (records != null) {
-            failedRequests.incrementAndGet();
-        }
-        return null;
-    }
-
-    private static void executeGetWithRetry(CloseableHttpClient client, String url, List<RequestRecord> records) {
-        for (int attempt = 1; attempt <= MAX_RETRIES; attempt++) {
-            long reqStart = System.currentTimeMillis();
-            try {
-                HttpGet get = new HttpGet(url);
-                try (CloseableHttpResponse response = client.execute(get)) {
-                    int status = response.getStatusLine().getStatusCode();
-                    EntityUtils.consume(response.getEntity());
-                    long latency = System.currentTimeMillis() - reqStart;
-
-                    if (status >= 200 && status < 300) {
-                        if (records != null) {
-                            records.add(new RequestRecord(reqStart, "GET", latency, status));
-                            successRequests.incrementAndGet();
-                        }
-                        return;
-                    }
-                }
-            } catch (IOException ignored) {
-            }
-        }
-        if (records != null) {
-            failedRequests.incrementAndGet();
-        }
-    }
-
-    private static String extractAlbumID(String json) {
-        Matcher matcher = ALBUM_ID_PATTERN.matcher(json);
-        return matcher.find() ? matcher.group(1) : null;
     }
 }
